@@ -1,0 +1,250 @@
+---
+- name: Register the target VM for this run
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_host: "edgecompute-lxc04"   # HARDCODED for UI testing - testing docker deploy onto the LXC on the new host
+    vm_user: "root"                    # HARDCODED for UI testing - "root" because target_host above is an LXC, not a VM (LXC containers have no pronto user)
+  tasks:
+    - name: Force target_host/vm_user for this UI-testing round, ignoring whatever the caller supplies
+      # extra_vars (AWX Job Template "Extra Variables", or a launch-time
+      # payload) always outrank this file's own vars: block, so a bad
+      # target_host/vm_user arriving that way (confirmed live: the
+      # EdgeCompute frontend was stamping target_host/vm_name/ct_name with
+      # a generic "<inventory name> / <host IP>" label on every launch)
+      # can't be fixed by reassigning target_host/vm_user themselves -
+      # set_fact can never override a variable that also arrived as an
+      # extra_var. Computing distinctly-named facts and using ONLY those
+      # names downstream is the one way around it.
+      ansible.builtin.set_fact:
+        resolved_target_host: "edgecompute-lxc04"
+        resolved_vm_user: "root"
+
+    - name: Add target VM to in-memory inventory
+      ansible.builtin.add_host:
+        name: "{{ resolved_target_host }}"
+        ansible_user: "{{ resolved_vm_user }}"
+        groups: docker_target
+
+- name: Install Docker, Compose and Traefik, then deploy the chosen apps
+  hosts: docker_target
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - vars/docker_apps.yml
+
+  vars:
+    # From AWX Survey - one VM can run several containers side by side. Each
+    # docker_apps entry works the same way regardless of what it is - a
+    # database, a web server, or any custom app - with the same range as a
+    # plain `docker run` command:
+    #   name: <docker_app_catalog key, or anything for a custom app>
+    #   image, port            - required for a custom app; override a catalog
+    #                            preset's defaults too, if given
+    #   command, environment   - optional passthroughs to the container (e.g.
+    #                            a database's own auth setup)
+    #   volumes                - list of "source:target[:mode]" strings, same
+    #                            syntax as `docker run -v` - named volumes and
+    #                            bind mounts freely mixed, any number of them
+    #   ports                  - list of "host:container" strings for any
+    #                            EXTRA port publishing beyond expose_http/
+    #                            tcp_funnel_port below (like `docker run -p`)
+    #   extra_compose           - raw dict merged straight into the compose
+    #                            service definition, for anything not covered
+    #                            above (restart policy, user, privileged,
+    #                            entrypoint, healthcheck, cap_add, etc)
+    #   expose_http + path_prefix - HTTP path-routing through Traefik, shared
+    #                            across every HTTP app on the one Funnel URL
+    #   tcp_funnel_port        - raw TCP Funnel forwarding (443/8443/10000),
+    #                            for a non-HTTP service (e.g. a database)
+    #                            reachable from genuinely outside the tailnet.
+    #                            Independent of expose_to_internet below -
+    #                            setting this on an entry is itself the
+    #                            opt-in. Auth is the entry's own
+    #                            responsibility via command/environment -
+    #                            never set this on a database with no auth.
+    # Any field left unset falls back to the catalog preset's default (see
+    # vars/docker_apps.yml); a name with no matching preset is a fully
+    # custom app and needs its own image/port.
+    docker_apps:
+      # HARDCODED for UI testing - public Odoo (POS) instance on edgecompute-vm02.
+      # Odoo needs a real Postgres backend (no SQLite support) - deployed as
+      # its own docker_apps entry, internal-only, reachable from the odoo
+      # entry via the shared "internal" Docker network using its service
+      # name "odoo-db" as the hostname (generic-app.yml.j2 always joins
+      # "internal" regardless of expose_http, and Docker's embedded DNS
+      # resolves service names across separate compose projects on the same
+      # external network - confirmed by reading the template directly).
+      # SECURITY NOTE: this password is a fresh credential generated for
+      # this deployment, not a pre-existing secret - still, once this is
+      # git-committed it's in plaintext history like everything else
+      # hardcoded this round. Change it (in both entries, they must match)
+      # before any real customer/POS data goes through this.
+      - name: odoo-db
+        image: "postgres:15"
+        port: 5432
+        expose_http: false
+        environment:
+          POSTGRES_USER: odoo
+          POSTGRES_PASSWORD: "yY0V4RRgRQizF5ld2uRbyi-J0Rf2cLYk"
+          POSTGRES_DB: postgres
+        volumes:
+          - "odoo_db_data:/var/lib/postgresql/data"
+      - name: odoo
+        image: "odoo:latest"
+        port: 8069
+        path_prefix: "/"
+        environment:
+          HOST: odoo-db
+          USER: odoo
+          PASSWORD: "yY0V4RRgRQizF5ld2uRbyi-J0Rf2cLYk"
+        volumes:
+          - "odoo_data:/var/lib/odoo"
+    wordpress_db_password: ""                  # From AWX Survey/Vault - required when wordpress is in docker_apps
+    # HARDCODED true for this UI-testing round - want the deployed app
+    # publicly reachable right away, no separate step needed. Covers every
+    # HTTP app above at once, via the one shared Traefik/Funnel URL.
+    expose_to_internet: true                   # From AWX Survey
+    expose_port: 80                            # From AWX Survey - Traefik's own port
+
+  tasks:
+    - name: Force exposure settings for this UI-testing round, ignoring whatever the caller supplies
+      # extra_vars (AWX Job Template "Extra Variables", or a launch-time
+      # payload) always outrank this file's own vars: block - see the
+      # matching resolved_vm_name/resolved_ct_name note in
+      # Create_VM_From_MultiVM_Template.yml/Create_LXC_App.yml. Applied here
+      # pre-emptively in case the frontend's payload ever includes these too.
+      ansible.builtin.set_fact:
+        resolved_expose_to_internet: true
+        resolved_expose_port: 80
+
+    - name: Check if Docker is already installed
+      ansible.builtin.command: docker --version
+      register: docker_check
+      changed_when: false
+      failed_when: false
+
+    - name: Install Docker (Debian/Ubuntu)
+      when: docker_check.rc != 0
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+        state: present
+        update_cache: true
+
+    - name: Ensure Docker service is running
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Check whether the shared 'web' Docker network exists
+      ansible.builtin.command: docker network inspect web
+      register: web_network_check
+      changed_when: false
+      failed_when: false
+
+    - name: Create shared 'web' Docker network for Traefik routing
+      ansible.builtin.command: docker network create web
+      when: web_network_check.rc != 0
+
+    - name: Check whether the shared 'internal' Docker network exists
+      # Private, never published, never routed by Traefik - lets apps reach
+      # a database container on this same VM (e.g. "redis:6379") without
+      # that database ever being reachable from the 'web' network or the
+      # public Funnel URL.
+      ansible.builtin.command: docker network inspect internal
+      register: internal_network_check
+      changed_when: false
+      failed_when: false
+
+    - name: Create shared 'internal' Docker network for inter-container access
+      ansible.builtin.command: docker network create internal
+      when: internal_network_check.rc != 0
+
+    - name: Deploy Traefik reverse proxy
+      block:
+        - name: Ensure Traefik directory exists
+          ansible.builtin.file:
+            path: /opt/traefik
+            state: directory
+            mode: "0755"
+
+        - name: Template Traefik compose file
+          ansible.builtin.template:
+            src: docker_apps/traefik-compose.yml.j2
+            dest: /opt/traefik/docker-compose.yml
+            mode: "0644"
+
+        - name: Start Traefik
+          # --quiet-pull suppresses per-layer pull progress, which can run to
+          # megabytes of output and get truncated by AWX's log display,
+          # burying the actual error underneath it. Captured explicitly and
+          # re-raised below so the real failure is always fully visible in
+          # the job output itself - no need to SSH in and look for it.
+          ansible.builtin.command: docker compose up -d --quiet-pull
+          args:
+            chdir: /opt/traefik
+          register: traefik_up
+          changed_when: true
+          failed_when: false
+
+        - name: Fail with the full Traefik startup error, if any
+          ansible.builtin.fail:
+            msg: "Traefik failed to start (rc={{ traefik_up.rc }}):\n{{ traefik_up.stderr }}"
+          when: traefik_up.rc != 0
+
+    - name: Deploy each requested app
+      ansible.builtin.include_tasks: install_docker_app_block.yml
+      loop: "{{ docker_apps }}"
+      loop_control:
+        loop_var: current_docker_app
+
+    - name: Expose any app with tcp_funnel_port set outside the tailnet
+      # Generic - works for any docker_apps entry, not just a specific name.
+      # Independent of expose_to_internet below - setting tcp_funnel_port on
+      # an entry is itself the explicit opt-in for that one app.
+      ansible.builtin.include_tasks: expose_tcp_funnel_block.yml
+      loop: "{{ docker_apps | selectattr('tcp_funnel_port', 'defined') | list }}"
+      loop_control:
+        loop_var: current_docker_app
+
+    - name: Expose HTTP apps to the public internet via Tailscale Funnel
+      # Private by default. Only runs when explicitly requested. Approval can
+      # take anywhere from seconds to days, so this doesn't wait or fail on
+      # it here - it hands off to a detached script running inside the VM
+      # that polls until approved, then enables Funnel on its own. One Funnel
+      # endpoint covers every HTTP app deployed above, path-routed by Traefik.
+      when: resolved_expose_to_internet | bool
+      block:
+        - name: Render the Tailscale Funnel enable script content
+          ansible.builtin.set_fact:
+            funnel_enable_script: "{{ lookup('template', playbook_dir + '/templates/enable-funnel.sh.j2') }}"
+          vars:
+            tailscale_hostname: "{{ inventory_hostname }}"
+            funnel_port: "{{ resolved_expose_port }}"
+
+        - name: Push the Funnel enable script to the VM
+          ansible.builtin.copy:
+            content: "{{ funnel_enable_script }}"
+            dest: /usr/local/bin/enable-funnel.sh
+            mode: "0700"
+
+        - name: Start the Funnel enable script as a detached systemd unit
+          ansible.builtin.command: >-
+            systemd-run --unit=enable-funnel --collect --no-block /usr/local/bin/enable-funnel.sh
+          changed_when: true
+
+    - name: Show access instructions
+      ansible.builtin.debug:
+        msg: >-
+          Deployed on {{ inventory_hostname }} behind Traefik (ports 80/443, routed by path - reachable via the tailnet
+          hostname, tailnet IP, or public Funnel URL alike):
+          {% for a in docker_apps %}{% set catalog_entry = docker_app_catalog[a.name] | default({}) %}{% set is_http = a.expose_http | default(catalog_entry.expose_http | default(true)) %}{{ a.name }}{{ (' via TCP Funnel on port ' ~ a.tcp_funnel_port ~ ' (reachable outside the tailnet)') if a.tcp_funnel_port is defined else (' at path ' ~ (a.path_prefix | default('/')) if is_http else ' (internal-only, no path/Funnel access)') }}{{ ', ' if not loop.last else '' }}{% endfor %}.
+          {{ ('A background script on ' ~ inventory_hostname ~ ' is waiting for tailnet admin approval, then will expose it '
+              ~ 'at https://' ~ inventory_hostname ~ '.<your-tailnet>.ts.net - check /var/log/tailscale-funnel.log there for status.')
+             if (resolved_expose_to_internet | bool)
+             else ('Private - reachable only over the tailnet at ' ~ inventory_hostname ~ ' (or its tailnet IP).'
+                   ~ ' Re-run this job with expose_to_internet=true if you want it public.') }}
